@@ -1,9 +1,14 @@
+import java.io.File
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
 }
+
+val envVersionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 2
+val envVersionName = System.getenv("VERSION_NAME") ?: "2.0.0"
 
 android {
     namespace = "id.viptube.app"
@@ -13,17 +18,34 @@ android {
         applicationId = "id.viptube.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = envVersionCode
+        versionName = envVersionName
 
         vectorDrawables {
             useSupportLibrary = true
         }
     }
 
+    signingConfigs {
+        val ksFile = file("release.keystore")
+        if (ksFile.exists() && !System.getenv("KEYSTORE_PASSWORD").isNullOrBlank()) {
+            create("persistentRelease") {
+                storeFile = ksFile
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS") ?: "viptube"
+                keyPassword = System.getenv("KEY_PASSWORD") ?: System.getenv("KEYSTORE_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            // Keep R8 disabled so NewPipeExtractor Rhino JS reflection never breaks,
+            // while still getting FULL Jetpack Compose release-mode performance (3-5x faster than debug!)
             isMinifyEnabled = false
+            isDebuggable = false
+            signingConfig = signingConfigs.findByName("persistentRelease")
+                ?: signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

@@ -6,8 +6,10 @@ import android.content.Context
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Environment
+import android.view.LayoutInflater
 import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -25,6 +27,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -38,6 +41,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.Player
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import id.viptube.app.R
 import id.viptube.app.data.*
 import id.viptube.app.ui.components.VideoCard
 import id.viptube.app.ui.theme.*
@@ -77,6 +81,7 @@ fun PlayerScreen(
     val context = LocalContext.current
     val activity = context as? Activity
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
 
     var showQualityDialog by remember { mutableStateOf(false) }
     var showSpeedDialog by remember { mutableStateOf(false) }
@@ -92,7 +97,7 @@ fun PlayerScreen(
     var gestureHudText by remember { mutableStateOf<String?>(null) }
     var skippedBadge by remember { mutableStateOf<String?>(null) }
 
-    // SponsorBlock auto-skip loop (isolated so it won't recompose unrelated lists)
+    // SponsorBlock auto-skip loop
     LaunchedEffect(player, detail, sponsorBlockEnabled) {
         if (!sponsorBlockEnabled || detail == null || detail.sponsorSegments.isEmpty()) return@LaunchedEffect
         while (true) {
@@ -139,29 +144,38 @@ fun PlayerScreen(
                     .background(Color.Black)
             ) {
                 val widthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+
+                // Inflate PlayerView from XML with app:surface_type="texture_view" -> FIXES BLACK VIDEO 100%!
                 if (player != null) {
                     AndroidView(
                         factory = { ctx ->
-                            PlayerView(ctx).apply {
-                                this.player = player
-                                useController = !isTouchLocked
-                            }
+                            val view = LayoutInflater.from(ctx)
+                                .inflate(R.layout.player_texture_view, null, false) as PlayerView
+                            view.player = player
+                            view.useController = !isTouchLocked
+                            playerViewRef = view
+                            view
                         },
-                        update = {
-                            it.player = player
-                            it.useController = !isTouchLocked
+                        update = { view ->
+                            if (view.player != player) view.player = player
+                            view.useController = !isTouchLocked
+                            playerViewRef = view
                         },
                         modifier = Modifier.fillMaxSize()
                     )
                 }
 
-                // Gesture overlay: Double-tap ±10s + Swipe brightness (left) / volume (right)
+                // Smart Gesture layer: forwards single tap to PlayerView controller!
                 if (!isTouchLocked) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .pointerInput(player) {
+                            .pointerInput(player, playerViewRef) {
                                 detectTapGestures(
+                                    onTap = {
+                                        val pv = playerViewRef ?: return@detectTapGestures
+                                        if (pv.isControllerFullyVisible) pv.hideController() else pv.showController()
+                                    },
                                     onDoubleTap = { offset ->
                                         val p = player ?: return@detectTapGestures
                                         if (offset.x < widthPx / 2f) {
@@ -177,7 +191,6 @@ fun PlayerScreen(
                             .pointerInput(player) {
                                 detectVerticalDragGestures { change, dragAmount ->
                                     if (change.position.x < widthPx / 2f) {
-                                        // Brightness (left half)
                                         val lp = activity?.window?.attributes
                                         if (lp != null) {
                                             val cur = if (lp.screenBrightness < 0f) 0.5f else lp.screenBrightness
@@ -187,7 +200,6 @@ fun PlayerScreen(
                                             gestureHudText = "☀ ${(next * 100).toInt()}%"
                                         }
                                     } else {
-                                        // Volume (right half)
                                         val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
                                         val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
                                         if (dragAmount < -18f) {
@@ -205,23 +217,31 @@ fun PlayerScreen(
                     )
                 }
 
-                // Top-left minimize button (hidden when locked)
+                // Glass minimize pill (top-left)
                 if (!isTouchLocked) {
-                    IconButton(
-                        onClick = onMinimize,
-                        modifier = Modifier.align(Alignment.TopStart).padding(4.dp)
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(8.dp)
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x99000000))
+                            .border(0.6.dp, Color(0x33FFFFFF), CircleShape)
+                            .clickable { onMinimize() },
+                        contentAlignment = Alignment.Center
                     ) {
                         Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Minimize", tint = Color.White)
                     }
                 }
 
-                // Touch Lock pill button
+                // Touch Lock pill (bottom-left)
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(8.dp)
-                        .clip(RoundedCornerShape(14.dp))
+                        .clip(RoundedCornerShape(16.dp))
                         .background(if (isTouchLocked) VtAccentRed else Color(0xAA000000))
+                        .border(0.6.dp, Color(0x33FFFFFF), RoundedCornerShape(16.dp))
                         .clickable { isTouchLocked = !isTouchLocked }
                         .padding(horizontal = 10.dp, vertical = 5.dp)
                 ) {
@@ -239,15 +259,15 @@ fun PlayerScreen(
                     }
                 }
 
-                // Gesture / SponsorBlock HUD
                 val hud = gestureHudText ?: skippedBadge
                 if (hud != null) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .padding(top = 12.dp)
-                            .clip(RoundedCornerShape(14.dp))
+                            .clip(RoundedCornerShape(16.dp))
                             .background(if (skippedBadge != null && gestureHudText == null) VtSponsorGreen else Color(0xCC000000))
+                            .border(0.6.dp, Color(0x33FFFFFF), RoundedCornerShape(16.dp))
                             .padding(horizontal = 12.dp, vertical = 6.dp)
                     ) {
                         Text(hud, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
@@ -279,9 +299,10 @@ fun PlayerScreen(
                             if (!isMusicMode) {
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(Color(0xFF1E3A24))
-                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Color(0x2830D158))
+                                        .border(0.75.dp, Color(0x4030D158), RoundedCornerShape(12.dp))
+                                        .padding(horizontal = 10.dp, vertical = 4.dp)
                                 ) {
                                     Text(
                                         "Tanpa Iklan • Geser Kiri/Kanan Layar untuk Kecerahan/Vol",
@@ -294,13 +315,13 @@ fun PlayerScreen(
                                 Text(
                                     text = video.title,
                                     color = VtTextPrimary,
-                                    fontSize = 17.sp,
+                                    fontSize = 18.sp,
                                     fontWeight = FontWeight.Bold,
-                                    lineHeight = 22.sp
+                                    lineHeight = 23.sp
                                 )
                                 Spacer(Modifier.height(4.dp))
                                 Text(
-                                    text = listOf(formatViews(video.viewCount), video.uploadDate)
+                                    text = listOf(formatViews(video.viewCount), formatUploadDate(video.uploadDate))
                                         .filter { it.isNotBlank() }.joinToString(" • "),
                                     color = VtTextSecondary,
                                     fontSize = 12.sp,
@@ -313,15 +334,21 @@ fun PlayerScreen(
                                 Spacer(Modifier.height(12.dp))
                             }
 
+                            // Frosted Glass Channel Card
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .background(VtSurface)
+                                    .border(0.75.dp, VtGlassBorder, RoundedCornerShape(20.dp))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 AsyncImage(
                                     model = video.uploaderAvatar,
                                     contentDescription = video.uploaderName,
                                     contentScale = ContentScale.Crop,
-                                    modifier = Modifier.size(36.dp).clip(CircleShape).background(VtChip)
+                                    modifier = Modifier.size(38.dp).clip(CircleShape).background(VtChip)
                                 )
                                 Spacer(Modifier.width(10.dp))
                                 Text(
@@ -347,9 +374,9 @@ fun PlayerScreen(
                                     Text(if (isSubscribed) "Disubscribe" else "Subscribe", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                                 }
                             }
-                            Spacer(Modifier.height(12.dp))
+                            Spacer(Modifier.height(10.dp))
 
-                            // Action pills
+                            // iOS Glass Action Pills
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -391,13 +418,14 @@ fun PlayerScreen(
                             }
 
                             if (detail.comments.isNotEmpty() && !isMusicMode) {
-                                Spacer(Modifier.height(14.dp))
+                                Spacer(Modifier.height(12.dp))
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(12.dp))
+                                        .clip(RoundedCornerShape(20.dp))
                                         .background(VtSurface)
-                                        .padding(12.dp)
+                                        .border(0.75.dp, VtGlassBorder, RoundedCornerShape(20.dp))
+                                        .padding(14.dp)
                                 ) {
                                     Text(
                                         "Komentar (${detail.comments.size})",
@@ -432,15 +460,15 @@ fun PlayerScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 12.dp)
-                                    .offset(y = (-12).dp),
+                                    .padding(horizontal = 16.dp)
+                                    .offset(y = (-6).dp),
                                 horizontalArrangement = Arrangement.End
                             ) {
                                 TextButton(onClick = {
                                     onAddToQueue(rel)
                                     Toast.makeText(context, "Ditambahkan ke Antrean", Toast.LENGTH_SHORT).show()
                                 }) {
-                                    Icon(Icons.Rounded.AddToQueue, contentDescription = null, tint = VtSponsorGreen, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Rounded.AddToQueue, contentDescription = null, tint = VtSponsorGreen, modifier = Modifier.size(15.dp))
                                     Spacer(Modifier.width(4.dp))
                                     Text("+ Antrean", color = VtSponsorGreen, fontSize = 12.sp)
                                 }
@@ -452,11 +480,10 @@ fun PlayerScreen(
         }
     }
 
-    // Quality dialog
     if (showQualityDialog && detail != null) {
         AlertDialog(
             onDismissRequest = { showQualityDialog = false },
-            containerColor = VtSurface,
+            containerColor = VtGlassSolid,
             title = { Text("Pilih Kualitas / Mode", color = VtTextPrimary) },
             text = {
                 Column {
@@ -464,13 +491,10 @@ fun PlayerScreen(
                         Text(
                             text = opt.label,
                             color = VtTextPrimary,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    onSelectStream(opt)
-                                    showQualityDialog = false
-                                }
-                                .padding(vertical = 12.dp)
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                onSelectStream(opt)
+                                showQualityDialog = false
+                            }.padding(vertical = 12.dp)
                         )
                     }
                 }
@@ -479,25 +503,21 @@ fun PlayerScreen(
         )
     }
 
-    // Subtitle/CC dialog
     if (showSubtitleDialog && detail != null) {
         AlertDialog(
             onDismissRequest = { showSubtitleDialog = false },
-            containerColor = VtSurface,
+            containerColor = VtGlassSolid,
             title = { Text("Subtitle / CC", color = VtTextPrimary) },
             text = {
                 Column {
                     Text(
                         "Matikan Subtitle",
                         color = if (activeSubtitleLabel == "Off") VtAccentRed else VtTextPrimary,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                activeSubtitleLabel = "Off"
-                                onSelectSubtitle(null)
-                                showSubtitleDialog = false
-                            }
-                            .padding(vertical = 10.dp)
+                        modifier = Modifier.fillMaxWidth().clickable {
+                            activeSubtitleLabel = "Off"
+                            onSelectSubtitle(null)
+                            showSubtitleDialog = false
+                        }.padding(vertical = 10.dp)
                     )
                     if (detail.subtitles.isEmpty()) {
                         Text("Video ini belum menyediakan subtitle.", color = VtTextSecondary, fontSize = 13.sp, modifier = Modifier.padding(vertical = 8.dp))
@@ -506,14 +526,11 @@ fun PlayerScreen(
                             Text(
                                 text = sub.label,
                                 color = if (activeSubtitleLabel == sub.languageCode) VtAccentRed else VtTextPrimary,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        activeSubtitleLabel = sub.languageCode.uppercase()
-                                        onSelectSubtitle(sub)
-                                        showSubtitleDialog = false
-                                    }
-                                    .padding(vertical = 10.dp)
+                                modifier = Modifier.fillMaxWidth().clickable {
+                                    activeSubtitleLabel = sub.languageCode.uppercase()
+                                    onSelectSubtitle(sub)
+                                    showSubtitleDialog = false
+                                }.padding(vertical = 10.dp)
                             )
                         }
                     }
@@ -523,11 +540,10 @@ fun PlayerScreen(
         )
     }
 
-    // Queue dialog
     if (showQueueDialog) {
         AlertDialog(
             onDismissRequest = { showQueueDialog = false },
-            containerColor = VtSurface,
+            containerColor = VtGlassSolid,
             title = { Text("Antrean Putar (${queue.size})", color = VtTextPrimary) },
             text = {
                 if (queue.isEmpty()) {
@@ -536,13 +552,10 @@ fun PlayerScreen(
                     Column(modifier = Modifier.heightIn(max = 320.dp)) {
                         queue.forEach { q ->
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        onRelatedClick(q)
-                                        showQueueDialog = false
-                                    }
-                                    .padding(vertical = 8.dp),
+                                modifier = Modifier.fillMaxWidth().clickable {
+                                    onRelatedClick(q)
+                                    showQueueDialog = false
+                                }.padding(vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(q.title, color = VtTextPrimary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
@@ -560,12 +573,11 @@ fun PlayerScreen(
         )
     }
 
-    // Save to Local Playlist dialog
     if (showPlaylistDialog && detail != null) {
         val currentVideo = detail.video
         AlertDialog(
             onDismissRequest = { showPlaylistDialog = false },
-            containerColor = VtSurface,
+            containerColor = VtGlassSolid,
             title = { Text("Simpan ke Playlist Lokal", color = VtTextPrimary) },
             text = {
                 Column {
@@ -595,13 +607,10 @@ fun PlayerScreen(
                     playlists.forEach { pl ->
                         val inside = pl.videos.any { it.url == currentVideo.url }
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    onToggleVideoInPlaylist(pl.id, currentVideo)
-                                    Toast.makeText(context, if (inside) "Dihapus dari ${pl.name}" else "Disimpan ke ${pl.name}", Toast.LENGTH_SHORT).show()
-                                }
-                                .padding(vertical = 8.dp),
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                onToggleVideoInPlaylist(pl.id, currentVideo)
+                                Toast.makeText(context, if (inside) "Dihapus dari ${pl.name}" else "Disimpan ke ${pl.name}", Toast.LENGTH_SHORT).show()
+                            }.padding(vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
@@ -621,12 +630,11 @@ fun PlayerScreen(
         )
     }
 
-    // Speed dialog
     if (showSpeedDialog) {
         val speeds = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
         AlertDialog(
             onDismissRequest = { showSpeedDialog = false },
-            containerColor = VtSurface,
+            containerColor = VtGlassSolid,
             title = { Text("Kecepatan Putar", color = VtTextPrimary) },
             text = {
                 Column {
@@ -634,14 +642,11 @@ fun PlayerScreen(
                         Text(
                             text = "${sp}x",
                             color = if (sp == currentSpeed) VtAccentRed else VtTextPrimary,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    currentSpeed = sp
-                                    player?.setPlaybackSpeed(sp)
-                                    showSpeedDialog = false
-                                }
-                                .padding(vertical = 10.dp)
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                currentSpeed = sp
+                                player?.setPlaybackSpeed(sp)
+                                showSpeedDialog = false
+                            }.padding(vertical = 10.dp)
                         )
                     }
                 }
@@ -666,7 +671,6 @@ private fun MusicPlayerHeader(
     onSwitchToVideo: () -> Unit,
     onMinimize: () -> Unit
 ) {
-    // Isolated progress polling so only this tiny header recomposes!
     var positionMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(1L) }
     LaunchedEffect(player) {
@@ -683,7 +687,9 @@ private fun MusicPlayerHeader(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(Color(0xFF141414))
+            .background(
+                Brush.verticalGradient(listOf(Color(0xFF1F161D), VtBackground))
+            )
             .padding(horizontal = 20.dp, vertical = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -692,29 +698,36 @@ private fun MusicPlayerHeader(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            IconButton(onClick = onMinimize) {
+            Box(
+                modifier = Modifier.size(36.dp).clip(CircleShape).background(VtSurface).border(0.75.dp, VtGlassBorder, CircleShape).clickable { onMinimize() },
+                contentAlignment = Alignment.Center
+            ) {
                 Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Minimize", tint = VtTextPrimary)
             }
             Text("Mode Musik • Latar Belakang", color = VtSponsorGreen, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            IconButton(onClick = onOpenQueue) {
-                Icon(Icons.Rounded.QueueMusic, contentDescription = "Antrean ($queueCount)", tint = VtTextPrimary)
+            Box(
+                modifier = Modifier.size(36.dp).clip(CircleShape).background(VtSurface).border(0.75.dp, VtGlassBorder, CircleShape).clickable { onOpenQueue() },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Rounded.QueueMusic, contentDescription = "Antrean ($queueCount)", tint = VtTextPrimary, modifier = Modifier.size(18.dp))
             }
         }
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(14.dp))
         AsyncImage(
             model = detail?.video?.thumbnailUrl ?: "",
             contentDescription = detail?.video?.title ?: "",
             contentScale = ContentScale.Crop,
             modifier = Modifier
-                .size(210.dp)
-                .clip(RoundedCornerShape(16.dp))
+                .size(220.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .border(1.dp, VtGlassBorder, RoundedCornerShape(24.dp))
                 .background(VtChip)
         )
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(16.dp))
         Text(
             text = detail?.video?.title ?: "Memuat...",
             color = VtTextPrimary,
-            fontSize = 17.sp,
+            fontSize = 18.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
@@ -722,12 +735,12 @@ private fun MusicPlayerHeader(
         )
         Spacer(Modifier.height(4.dp))
         Text(detail?.video?.uploaderName ?: "", color = VtTextSecondary, fontSize = 13.sp, maxLines = 1)
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(12.dp))
         Slider(
             value = (positionMs.toFloat() / durationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f),
             onValueChange = { frac -> player?.seekTo((frac * durationMs).toLong()) },
             colors = SliderDefaults.colors(
-                thumbColor = VtAccentRed,
+                thumbColor = Color.White,
                 activeTrackColor = VtAccentRed,
                 inactiveTrackColor = VtChip
             ),
@@ -750,12 +763,15 @@ private fun MusicPlayerHeader(
                     tint = if (isRepeatOne) VtAccentRed else VtTextSecondary
                 )
             }
-            IconButton(onClick = onPrev, modifier = Modifier.size(48.dp)) {
-                Icon(Icons.Rounded.SkipPrevious, contentDescription = "Sebelumnya", tint = VtTextPrimary, modifier = Modifier.size(34.dp))
+            Box(
+                modifier = Modifier.size(48.dp).clip(CircleShape).background(VtSurface).border(0.75.dp, VtGlassBorder, CircleShape).clickable { onPrev() },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Rounded.SkipPrevious, contentDescription = "Sebelumnya", tint = VtTextPrimary, modifier = Modifier.size(28.dp))
             }
             Box(
                 modifier = Modifier
-                    .size(62.dp)
+                    .size(64.dp)
                     .clip(CircleShape)
                     .background(Color.White)
                     .clickable { onTogglePlay() },
@@ -768,8 +784,11 @@ private fun MusicPlayerHeader(
                     modifier = Modifier.size(34.dp)
                 )
             }
-            IconButton(onClick = onNext, modifier = Modifier.size(48.dp)) {
-                Icon(Icons.Rounded.SkipNext, contentDescription = "Berikutnya", tint = VtTextPrimary, modifier = Modifier.size(34.dp))
+            Box(
+                modifier = Modifier.size(48.dp).clip(CircleShape).background(VtSurface).border(0.75.dp, VtGlassBorder, CircleShape).clickable { onNext() },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Rounded.SkipNext, contentDescription = "Berikutnya", tint = VtTextPrimary, modifier = Modifier.size(28.dp))
             }
             IconButton(onClick = onSwitchToVideo) {
                 Icon(Icons.Rounded.OndemandVideo, contentDescription = "Video", tint = VtTextSecondary)
@@ -788,9 +807,10 @@ private fun ActionPill(
     Row(
         modifier = Modifier
             .clip(RoundedCornerShape(20.dp))
-            .background(if (highlighted) Color(0xFF1E3A24) else VtChip)
+            .background(if (highlighted) Color(0x2830D158) else VtSurface)
+            .border(0.75.dp, if (highlighted) Color(0x5530D158) else VtGlassBorder, RoundedCornerShape(20.dp))
             .clickable { onClick() }
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 13.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(
