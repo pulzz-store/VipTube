@@ -25,6 +25,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import id.viptube.app.data.VideoItem
 import id.viptube.app.data.YouTubeRepository
+import id.viptube.app.ui.components.FilterChipsRow
 import id.viptube.app.ui.components.VideoCard
 import id.viptube.app.ui.theme.*
 import kotlinx.coroutines.delay
@@ -35,6 +36,8 @@ fun SearchScreen(
     onBack: () -> Unit,
     onVideoClick: (VideoItem) -> Unit
 ) {
+    val filters = listOf("Semua", "Video", "Channel", "Playlist")
+    var selectedFilter by remember { mutableStateOf("Semua") }
     var query by remember { mutableStateOf("") }
     var suggestions by remember { mutableStateOf<List<String>>(emptyList()) }
     var results by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
@@ -42,13 +45,13 @@ fun SearchScreen(
     var showSuggestions by remember { mutableStateOf(true) }
     val scope = rememberCoroutineScope()
 
-    fun runSearch(q: String) {
+    fun runSearch(q: String, filter: String = selectedFilter) {
         if (q.isBlank()) return
         query = q
         showSuggestions = false
         isSearching = true
         scope.launch {
-            YouTubeRepository.search(q).onSuccess {
+            YouTubeRepository.search(q, filter).onSuccess {
                 results = it
             }
             isSearching = false
@@ -105,6 +108,17 @@ fun SearchScreen(
                     Icon(Icons.Rounded.Close, contentDescription = "Hapus", tint = VtTextPrimary)
                 }
             }
+        }
+
+        if (!showSuggestions && query.isNotBlank()) {
+            FilterChipsRow(
+                categories = filters,
+                selected = selectedFilter,
+                onSelect = { f ->
+                    selectedFilter = f
+                    runSearch(query, f)
+                }
+            )
         }
 
         when {

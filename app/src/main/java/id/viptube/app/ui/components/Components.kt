@@ -17,12 +17,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import id.viptube.app.data.VideoItem
+import id.viptube.app.data.fallbackThumbnail
 import id.viptube.app.data.formatDuration
 import id.viptube.app.data.formatViews
 import id.viptube.app.ui.theme.*
@@ -123,6 +126,9 @@ fun VideoCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val thumbUrl = fallbackThumbnail(video.id).ifEmpty { video.thumbnailUrl }
+
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -133,10 +139,14 @@ fun VideoCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
-                .background(VtSurface)
+                .background(Color(0xFF1F1F1F))
         ) {
             AsyncImage(
-                model = video.thumbnailUrl,
+                model = ImageRequest.Builder(context)
+                    .data(thumbUrl)
+                    .size(640, 360)
+                    .crossfade(false)
+                    .build(),
                 contentDescription = video.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -163,15 +173,36 @@ fun VideoCard(
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.Top
         ) {
-            AsyncImage(
-                model = video.uploaderAvatar.ifBlank { video.thumbnailUrl },
-                contentDescription = video.uploaderName,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(VtChip)
-            )
+            if (video.uploaderAvatar.isNotBlank()) {
+                AsyncImage(
+                    model = ImageRequest.Builder(context)
+                        .data(video.uploaderAvatar)
+                        .size(96, 96)
+                        .crossfade(false)
+                        .build(),
+                    contentDescription = video.uploaderName,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(VtChip)
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(VtChip),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = video.uploaderName.take(1).uppercase().ifEmpty { "V" },
+                        color = VtTextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -211,6 +242,7 @@ fun MiniPlayerBar(
     onExpand: () -> Unit,
     onClose: () -> Unit
 ) {
+    val thumbUrl = fallbackThumbnail(video.id).ifEmpty { video.thumbnailUrl }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -223,10 +255,10 @@ fun MiniPlayerBar(
             modifier = Modifier
                 .width(if (isMusicMode) 60.dp else 96.dp)
                 .height(60.dp)
-                .background(Color.Black)
+                .background(Color(0xFF1F1F1F))
         ) {
             AsyncImage(
-                model = video.thumbnailUrl,
+                model = thumbUrl,
                 contentDescription = video.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()

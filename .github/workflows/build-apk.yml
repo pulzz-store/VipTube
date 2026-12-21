@@ -41,11 +41,10 @@ jobs:
           name: VipTube-APK
           path: dist/VipTube.apk
 
-      - name: Publish Release
+      - name: Publish Release (Always)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
           name: VipTube Build #${{ github.run_number }}
           files: dist/VipTube.apk
           generate_release_notes: true
-

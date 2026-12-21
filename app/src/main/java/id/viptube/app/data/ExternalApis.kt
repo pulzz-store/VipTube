@@ -52,4 +52,39 @@ object ExternalApis {
             null
         }
     }
+
+    suspend fun checkLatestGitHubRelease(repo: String): GitHubReleaseInfo? = withContext(Dispatchers.IO) {
+        val clean = repo.trim().removePrefix("https://github.com/").trim('/')
+        if (!clean.contains("/")) return@withContext null
+        val url = "https://api.github.com/repos/$clean/releases/latest"
+        try {
+            val req = Request.Builder()
+                .url(url)
+                .header("Accept", "application/vnd.github+json")
+                .build()
+            client.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) return@withContext null
+                val body = res.body?.string() ?: return@withContext null
+                val obj = JSONObject(body)
+                val tag = obj.optString("tag_name", "")
+                val name = obj.optString("name", tag)
+                val htmlUrl = obj.optString("html_url", "https://github.com/$clean/releases")
+                var apkUrl = htmlUrl
+                val assets = obj.optJSONArray("assets")
+                if (assets != null) {
+                    for (i in 0 until assets.length()) {
+                        val a = assets.getJSONObject(i)
+                        val dl = a.optString("browser_download_url", "")
+                        if (dl.endsWith(".apk", ignoreCase = true)) {
+                            apkUrl = dl
+                            break
+                        }
+                    }
+                }
+                if (tag.isNotBlank()) GitHubReleaseInfo(tag, name, apkUrl, htmlUrl) else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
 }
