@@ -95,20 +95,58 @@ object YouTubeRepository {
                 if (returnDislikeEnabled) ExternalApis.fetchDislikeCount(videoId) else null
             }
 
+            // Pick best M4A/MP4 audio for MergingMediaSource & Music Mode
+            val bestAudio = extractor.audioStreams
+                .filter { !it.content.isNullOrBlank() }
+                .sortedWith(
+                    compareByDescending<org.schabi.newpipe.extractor.stream.AudioStream> {
+                        it.format?.mimeType?.contains("mp4", ignoreCase = true) == true ||
+                            it.codec.orEmpty().contains("mp4a", ignoreCase = true)
+                    }.thenByDescending { it.averageBitrate }
+                )
+                .firstOrNull()
+
+            // 1. Progressive streams (video + audio built-in, most compatible!)
             val progressiveStreams = extractor.videoStreams
                 .filter { !it.content.isNullOrBlank() }
-                .sortedByDescending { it.height }
-                .map {
+                .map { vs ->
+                    val mime = vs.format?.mimeType.orEmpty()
+                    val h264 = mime.contains("mp4", ignoreCase = true) || vs.codec.orEmpty().contains("avc", ignoreCase = true)
                     StreamOption(
-                        label = "${it.resolution ?: "${it.height}p"} (MP4)",
-                        url = it.content,
-                        height = it.height
+                        label = "${vs.resolution ?: "${vs.height}p"} ${if (h264) "MP4" else "Stream"}",
+                        url = vs.content,
+                        height = vs.height,
+                        isAudioOnly = false,
+                        isVideoOnly = false,
+                        audioUrl = null,
+                        isH264 = h264
                     )
                 }
 
-            val bestAudio = extractor.audioStreams
-                .filter { !it.content.isNullOrBlank() }
-                .maxByOrNull { it.averageBitrate }
+            // 2. Adaptive videoOnly streams paired with bestAudio via MergingMediaSource!
+            val mergedStreams = if (bestAudio != null) {
+                extractor.videoOnlyStreams
+                    .filter { !it.content.isNullOrBlank() && it.height in 144..1080 }
+                    .map { vs ->
+                        val mime = vs.format?.mimeType.orEmpty()
+                        val codec = vs.codec.orEmpty()
+                        val h264 = mime.contains("mp4", ignoreCase = true) || codec.contains("avc", ignoreCase = true)
+                        StreamOption(
+                            label = "${vs.resolution ?: "${vs.height}p"} HD ${if (h264) "H.264" else "WebM"}",
+                            url = vs.content,
+                            height = vs.height,
+                            isAudioOnly = false,
+                            isVideoOnly = true,
+                            audioUrl = bestAudio.content,
+                            isH264 = h264
+                        )
+                    }
+                    .sortedWith(
+                        compareByDescending<StreamOption> { it.isH264 }
+                            .thenByDescending { it.height }
+                    )
+                    .distinctBy { it.height }
+            } else emptyList()
 
             val audioOptions = if (bestAudio != null) {
                 listOf(
@@ -116,10 +154,19 @@ object YouTubeRepository {
                         label = "Audio Saja (${bestAudio.averageBitrate} kbps)",
                         url = bestAudio.content,
                         height = 0,
-                        isAudioOnly = true
+                        isAudioOnly = true,
+                        isVideoOnly = false,
+                        isH264 = true
                     )
                 )
             } else emptyList()
+
+            val allVideoStreams = (progressiveStreams + mergedStreams)
+                .sortedWith(
+                    compareByDescending<StreamOption> { it.isH264 }
+                        .thenByDescending { !it.isVideoOnly }
+                        .thenByDescending { it.height }
+                )
 
             val subtitles = try {
                 extractor.subtitlesDefault.mapNotNull { sub ->
@@ -171,7 +218,7 @@ object YouTubeRepository {
                 },
                 durationSec = extractor.length,
                 viewCount = extractor.viewCount,
-                uploadDate = extractor.textualUploadDate ?: ""
+                uploadDate = formatUploadDate(extractor.textualUploadDate ?: "")
             )
 
             VideoDetail(
@@ -179,7 +226,7 @@ object YouTubeRepository {
                 description = extractor.description?.content ?: "",
                 likeCount = extractor.likeCount,
                 dislikeCount = dislikeDeferred.await(),
-                streams = (progressiveStreams + audioOptions).distinctBy { it.label },
+                streams = (allVideoStreams + audioOptions).distinctBy { it.label },
                 subtitles = subtitles,
                 audioStreamUrl = bestAudio?.content,
                 relatedVideos = related,
@@ -243,7 +290,7 @@ object YouTubeRepository {
             thumbnailUrl = thumb,
             durationSec = duration,
             viewCount = viewCount,
-            uploadDate = textualUploadDate ?: ""
+            uploadDate = formatUploadDate(textualUploadDate ?: "")
         )
     }
 }

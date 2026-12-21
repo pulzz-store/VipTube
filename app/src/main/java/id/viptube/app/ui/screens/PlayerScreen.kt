@@ -3,6 +3,8 @@ package id.viptube.app.ui.screens
 import android.app.Activity
 import android.app.DownloadManager
 import android.content.Context
+import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Environment
@@ -11,8 +13,6 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -29,7 +29,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -46,21 +45,25 @@ import id.viptube.app.data.*
 import id.viptube.app.ui.components.VideoCard
 import id.viptube.app.ui.theme.*
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @Composable
 fun PlayerScreen(
-    player: Player?,
+    player: Player,
     detail: VideoDetail?,
+    activeStreamLabel: String,
     queue: List<VideoItem>,
     playlists: List<LocalPlaylist>,
     isPlaying: Boolean,
     isMusicMode: Boolean,
     isRepeatOne: Boolean,
+    isFullscreen: Boolean,
     isLoading: Boolean,
     errorMsg: String?,
     isSubscribed: Boolean,
     isWatchLater: Boolean,
     sponsorBlockEnabled: Boolean,
+    onToggleFullscreen: () -> Unit,
     onToggleMusicMode: () -> Unit,
     onToggleRepeat: () -> Unit,
     onPrevTrack: () -> Unit,
@@ -80,32 +83,42 @@ fun PlayerScreen(
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
-    val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
-    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+    val scope = rememberCoroutineScope()
 
     var showQualityDialog by remember { mutableStateOf(false) }
     var showSpeedDialog by remember { mutableStateOf(false) }
     var showSubtitleDialog by remember { mutableStateOf(false) }
     var showQueueDialog by remember { mutableStateOf(false) }
     var showPlaylistDialog by remember { mutableStateOf(false) }
+    var showAiDialog by remember { mutableStateOf(false) }
+    var aiSummaryText by remember { mutableStateOf("") }
+    var isAiLoading by remember { mutableStateOf(false) }
     var newPlaylistName by remember { mutableStateOf("") }
 
     var currentSpeed by remember { mutableFloatStateOf(1f) }
     var activeSubtitleLabel by remember { mutableStateOf("Off") }
     var expandDesc by remember { mutableStateOf(false) }
     var isTouchLocked by remember { mutableStateOf(false) }
-    var gestureHudText by remember { mutableStateOf<String?>(null) }
+    var showControls by remember { mutableStateOf(true) }
     var skippedBadge by remember { mutableStateOf<String?>(null) }
+
+    // Auto-hide controls after 3.5s while playing
+    LaunchedEffect(showControls, isPlaying, isTouchLocked) {
+        if (showControls && isPlaying && !isTouchLocked) {
+            delay(3500)
+            showControls = false
+        }
+    }
 
     // SponsorBlock auto-skip loop
     LaunchedEffect(player, detail, sponsorBlockEnabled) {
         if (!sponsorBlockEnabled || detail == null || detail.sponsorSegments.isEmpty()) return@LaunchedEffect
         while (true) {
             delay(700)
-            val posSec = (player?.currentPosition ?: 0L) / 1000.0
+            val posSec = player.currentPosition / 1000.0
             val hit = detail.sponsorSegments.firstOrNull { posSec >= it.startSec && posSec < it.endSec - 0.5 }
             if (hit != null) {
-                player?.seekTo((hit.endSec * 1000).toLong())
+                player.seekTo((hit.endSec * 1000).toLong())
                 skippedBadge = "Melewati ${hit.category}"
                 delay(1800)
                 skippedBadge = null
@@ -113,15 +126,8 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(gestureHudText) {
-        if (gestureHudText != null) {
-            delay(900)
-            gestureHudText = null
-        }
-    }
-
     Column(modifier = Modifier.fillMaxSize().background(VtBackground)) {
-        if (isMusicMode) {
+        if (isMusicMode && !isFullscreen) {
             MusicPlayerHeader(
                 player = player,
                 detail = detail,
@@ -129,7 +135,7 @@ fun PlayerScreen(
                 isRepeatOne = isRepeatOne,
                 queueCount = queue.size,
                 onOpenQueue = { showQueueDialog = true },
-                onTogglePlay = { player?.let { if (it.isPlaying) it.pause() else it.play() } },
+                onTogglePlay = { if (player.isPlaying) player.pause() else player.play() },
                 onPrev = onPrevTrack,
                 onNext = onNextTrack,
                 onToggleRepeat = onToggleRepeat,
@@ -137,340 +143,268 @@ fun PlayerScreen(
                 onMinimize = onMinimize
             )
         } else {
-            BoxWithConstraints(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(16f / 9f)
-                    .background(Color.Black)
-            ) {
-                val widthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+            val videoBoxModifier = if (isFullscreen) {
+                Modifier.fillMaxSize().background(Color.Black)
+            } else {
+                Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black)
+            }
 
-                // Inflate PlayerView from XML with app:surface_type="texture_view" -> FIXES BLACK VIDEO 100%!
-                if (player != null) {
-                    AndroidView(
-                        factory = { ctx ->
-                            val view = LayoutInflater.from(ctx)
-                                .inflate(R.layout.player_texture_view, null, false) as PlayerView
-                            view.player = player
-                            view.useController = !isTouchLocked
-                            playerViewRef = view
-                            view
-                        },
-                        update = { view ->
-                            if (view.player != player) view.player = player
-                            view.useController = !isTouchLocked
-                            playerViewRef = view
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-
-                // Smart Gesture layer: forwards single tap to PlayerView controller!
-                if (!isTouchLocked) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .pointerInput(player, playerViewRef) {
-                                detectTapGestures(
-                                    onTap = {
-                                        val pv = playerViewRef ?: return@detectTapGestures
-                                        if (pv.isControllerFullyVisible) pv.hideController() else pv.showController()
-                                    },
-                                    onDoubleTap = { offset ->
-                                        val p = player ?: return@detectTapGestures
-                                        if (offset.x < widthPx / 2f) {
-                                            p.seekTo((p.currentPosition - 10_000L).coerceAtLeast(0L))
-                                            gestureHudText = "⏪ -10 dtk"
-                                        } else {
-                                            p.seekTo(p.currentPosition + 10_000L)
-                                            gestureHudText = "+10 dtk ⏩"
-                                        }
-                                    }
-                                )
-                            }
-                            .pointerInput(player) {
-                                detectVerticalDragGestures { change, dragAmount ->
-                                    if (change.position.x < widthPx / 2f) {
-                                        val lp = activity?.window?.attributes
-                                        if (lp != null) {
-                                            val cur = if (lp.screenBrightness < 0f) 0.5f else lp.screenBrightness
-                                            val next = (cur - dragAmount / 500f).coerceIn(0.05f, 1f)
-                                            lp.screenBrightness = next
-                                            activity.window.attributes = lp
-                                            gestureHudText = "☀ ${(next * 100).toInt()}%"
-                                        }
-                                    } else {
-                                        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-                                        val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                                        if (dragAmount < -18f) {
-                                            val nv = (curVol + 1).coerceAtMost(maxVol)
-                                            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, nv, 0)
-                                            gestureHudText = "🔊 ${(nv * 100 / maxVol)}%"
-                                        } else if (dragAmount > 18f) {
-                                            val nv = (curVol - 1).coerceAtLeast(0)
-                                            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, nv, 0)
-                                            gestureHudText = "🔉 ${(nv * 100 / maxVol)}%"
-                                        }
-                                    }
-                                }
-                            }
-                    )
-                }
-
-                // Glass minimize pill (top-left)
-                if (!isTouchLocked) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(8.dp)
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(Color(0x99000000))
-                            .border(0.6.dp, Color(0x33FFFFFF), CircleShape)
-                            .clickable { onMinimize() },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Minimize", tint = Color.White)
-                    }
-                }
-
-                // Touch Lock pill (bottom-left)
-                Box(
+            Box(modifier = videoBoxModifier) {
+                // Direct in-process ExoPlayer + XML TextureView -> 100% visible video!
+                AndroidView(
+                    factory = { ctx ->
+                        (LayoutInflater.from(ctx).inflate(R.layout.player_texture_view, null, false) as PlayerView).apply {
+                            this.player = player
+                            this.useController = false
+                        }
+                    },
+                    update = { view ->
+                        if (view.player != player) view.player = player
+                    },
                     modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(8.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(if (isTouchLocked) VtAccentRed else Color(0xAA000000))
-                        .border(0.6.dp, Color(0x33FFFFFF), RoundedCornerShape(16.dp))
-                        .clickable { isTouchLocked = !isTouchLocked }
-                        .padding(horizontal = 10.dp, vertical = 5.dp)
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            if (isTouchLocked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
-                            contentDescription = "Kunci Layar",
-                            tint = Color.White,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        if (isTouchLocked) {
+                        .fillMaxSize()
+                        .clickable { if (!isTouchLocked) showControls = !showControls }
+                )
+
+                // Clean Compose Controls Overlay (ZERO touch conflicts with seekbar!)
+                if (showControls && !isTouchLocked) {
+                    VideoControlsOverlay(
+                        player = player,
+                        isPlaying = isPlaying,
+                        isFullscreen = isFullscreen,
+                        streamBadge = activeStreamLabel,
+                        onMinimize = {
+                            if (isFullscreen) onToggleFullscreen() else onMinimize()
+                        },
+                        onTogglePlay = { if (player.isPlaying) player.pause() else player.play() },
+                        onRewind = { player.seekTo((player.currentPosition - 10_000L).coerceAtLeast(0L)) },
+                        onForward = { player.seekTo(player.currentPosition + 10_000L) },
+                        onToggleFullscreen = onToggleFullscreen,
+                        onLock = { isTouchLocked = true; showControls = false }
+                    )
+                }
+
+                // Touch Lock unlock button
+                if (isTouchLocked) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(12.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(VtAccentRed)
+                            .clickable { isTouchLocked = false; showControls = true }
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Lock, contentDescription = "Buka Kunci", tint = Color.White, modifier = Modifier.size(14.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("Buka Kunci", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
 
-                val hud = gestureHudText ?: skippedBadge
-                if (hud != null) {
+                if (skippedBadge != null) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .padding(top = 12.dp)
                             .clip(RoundedCornerShape(16.dp))
-                            .background(if (skippedBadge != null && gestureHudText == null) VtSponsorGreen else Color(0xCC000000))
-                            .border(0.6.dp, Color(0x33FFFFFF), RoundedCornerShape(16.dp))
-                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .background(VtSponsorGreen)
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
                     ) {
-                        Text(hud, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text(skippedBadge ?: "", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
         }
 
-        when {
-            isLoading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = VtAccentRed)
-            }
-            errorMsg != null -> Column(
-                modifier = Modifier.fillMaxSize().padding(24.dp),
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Text(errorMsg, color = VtTextSecondary)
-                Spacer(Modifier.height(10.dp))
-                Button(onClick = onRetry, colors = ButtonDefaults.buttonColors(containerColor = VtAccentRed)) {
-                    Text("Coba Lagi")
+        if (!isFullscreen) {
+            when {
+                isLoading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = VtAccentRed)
                 }
-            }
-            detail != null -> {
-                val video = detail.video
-                LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    item {
-                        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
-                            if (!isMusicMode) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(Color(0x2830D158))
-                                        .border(0.75.dp, Color(0x4030D158), RoundedCornerShape(12.dp))
-                                        .padding(horizontal = 10.dp, vertical = 4.dp)
-                                ) {
-                                    Text(
-                                        "Tanpa Iklan • Geser Kiri/Kanan Layar untuk Kecerahan/Vol",
-                                        color = VtSponsorGreen,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                }
-                                Spacer(Modifier.height(8.dp))
-                                Text(
-                                    text = video.title,
-                                    color = VtTextPrimary,
-                                    fontSize = 18.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    lineHeight = 23.sp
-                                )
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    text = listOf(formatViews(video.viewCount), formatUploadDate(video.uploadDate))
-                                        .filter { it.isNotBlank() }.joinToString(" • "),
-                                    color = VtTextSecondary,
-                                    fontSize = 12.sp,
-                                    modifier = Modifier.clickable { expandDesc = !expandDesc }
-                                )
-                                if (expandDesc && detail.description.isNotBlank()) {
+                errorMsg != null -> Column(
+                    modifier = Modifier.fillMaxSize().padding(24.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(errorMsg, color = VtTextSecondary)
+                    Spacer(Modifier.height(10.dp))
+                    Button(onClick = onRetry, colors = ButtonDefaults.buttonColors(containerColor = VtAccentRed)) {
+                        Text("Coba Lagi")
+                    }
+                }
+                detail != null -> {
+                    val video = detail.video
+                    LazyColumn(modifier = Modifier.fillMaxSize()) {
+                        item {
+                            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                                if (!isMusicMode) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(Color(0x2830D158))
+                                                .border(0.75.dp, Color(0x4030D158), RoundedCornerShape(12.dp))
+                                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                                        ) {
+                                            Text(
+                                                "Tanpa Iklan • $activeStreamLabel",
+                                                color = VtSponsorGreen,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
                                     Spacer(Modifier.height(8.dp))
-                                    Text(detail.description, color = VtTextSecondary, fontSize = 13.sp, maxLines = 10, overflow = TextOverflow.Ellipsis)
-                                }
-                                Spacer(Modifier.height(12.dp))
-                            }
-
-                            // Frosted Glass Channel Card
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(20.dp))
-                                    .background(VtSurface)
-                                    .border(0.75.dp, VtGlassBorder, RoundedCornerShape(20.dp))
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                AsyncImage(
-                                    model = video.uploaderAvatar,
-                                    contentDescription = video.uploaderName,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.size(38.dp).clip(CircleShape).background(VtChip)
-                                )
-                                Spacer(Modifier.width(10.dp))
-                                Text(
-                                    video.uploaderName,
-                                    color = VtTextPrimary,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.weight(1f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Button(
-                                    onClick = {
-                                        onToggleSubscribe(ChannelSub(video.uploaderName, video.uploaderUrl, video.uploaderAvatar))
-                                    },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = if (isSubscribed) VtChip else Color.White,
-                                        contentColor = if (isSubscribed) Color.White else Color.Black
-                                    ),
-                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-                                    shape = RoundedCornerShape(20.dp)
-                                ) {
-                                    Text(if (isSubscribed) "Disubscribe" else "Subscribe", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                }
-                            }
-                            Spacer(Modifier.height(10.dp))
-
-                            // iOS Glass Action Pills
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                ActionPill(
-                                    icon = if (isMusicMode) Icons.Rounded.Videocam else Icons.Rounded.MusicNote,
-                                    label = if (isMusicMode) "Mode Video" else "Mode Musik",
-                                    highlighted = isMusicMode
-                                ) { onToggleMusicMode() }
-                                ActionPill(Icons.Rounded.QueueMusic, "Antrean (${queue.size})") { showQueueDialog = true }
-                                ActionPill(Icons.Rounded.PlaylistAdd, "Playlist") { showPlaylistDialog = true }
-                                ActionPill(Icons.Rounded.ClosedCaption, "CC: $activeSubtitleLabel") { showSubtitleDialog = true }
-                                ActionPill(Icons.Rounded.ThumbUp, formatCompactCount(detail.likeCount)) {}
-                                ActionPill(
-                                    Icons.Rounded.ThumbDown,
-                                    detail.dislikeCount?.let { formatCompactCount(it) } ?: "Dislike"
-                                ) {}
-                                ActionPill(Icons.Rounded.HighQuality, "Kualitas") { showQualityDialog = true }
-                                ActionPill(Icons.Rounded.Speed, "${currentSpeed}x") { showSpeedDialog = true }
-                                ActionPill(Icons.Rounded.PictureInPictureAlt, "PiP") { onEnterPip() }
-                                ActionPill(
-                                    Icons.Rounded.WatchLater,
-                                    if (isWatchLater) "Tersimpan" else "Nanti"
-                                ) { onToggleWatchLater(video) }
-                                ActionPill(Icons.Rounded.Download, "Unduh") {
-                                    val stream = if (isMusicMode) {
-                                        detail.streams.firstOrNull { it.isAudioOnly } ?: detail.streams.firstOrNull()
-                                    } else {
-                                        detail.streams.firstOrNull { !it.isAudioOnly } ?: detail.streams.firstOrNull()
+                                    Text(
+                                        text = video.title,
+                                        color = VtTextPrimary,
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        lineHeight = 23.sp
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = listOf(formatViews(video.viewCount), formatUploadDate(video.uploadDate))
+                                            .filter { it.isNotBlank() }.joinToString(" • "),
+                                        color = VtTextSecondary,
+                                        fontSize = 12.sp,
+                                        modifier = Modifier.clickable { expandDesc = !expandDesc }
+                                    )
+                                    if (expandDesc && detail.description.isNotBlank()) {
+                                        Spacer(Modifier.height(8.dp))
+                                        Text(detail.description, color = VtTextSecondary, fontSize = 13.sp, maxLines = 10, overflow = TextOverflow.Ellipsis)
                                     }
-                                    if (stream != null) {
-                                        enqueueDownload(context, video.title, stream.url, stream.isAudioOnly)
-                                    } else {
-                                        Toast.makeText(context, "Stream unduhan tidak tersedia", Toast.LENGTH_SHORT).show()
-                                    }
+                                    Spacer(Modifier.height(12.dp))
                                 }
-                            }
 
-                            if (detail.comments.isNotEmpty() && !isMusicMode) {
-                                Spacer(Modifier.height(12.dp))
-                                Column(
+                                // Frosted Glass Channel Card
+                                Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(20.dp))
                                         .background(VtSurface)
                                         .border(0.75.dp, VtGlassBorder, RoundedCornerShape(20.dp))
-                                        .padding(14.dp)
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        "Komentar (${detail.comments.size})",
-                                        color = VtTextPrimary,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold
+                                    AsyncImage(
+                                        model = video.uploaderAvatar,
+                                        contentDescription = video.uploaderName,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.size(38.dp).clip(CircleShape).background(VtChip)
                                     )
-                                    Spacer(Modifier.height(6.dp))
-                                    val first = detail.comments.first()
+                                    Spacer(Modifier.width(10.dp))
                                     Text(
-                                        "${first.author}: ${first.text}",
-                                        color = VtTextSecondary,
-                                        fontSize = 12.sp,
-                                        maxLines = 2,
+                                        video.uploaderName,
+                                        color = VtTextPrimary,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    Button(
+                                        onClick = {
+                                            onToggleSubscribe(ChannelSub(video.uploaderName, video.uploaderUrl, video.uploaderAvatar))
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = if (isSubscribed) VtChip else Color.White,
+                                            contentColor = if (isSubscribed) Color.White else Color.Black
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                                        shape = RoundedCornerShape(20.dp)
+                                    ) {
+                                        Text(if (isSubscribed) "Disubscribe" else "Subscribe", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                    }
                                 }
-                            }
-                            Spacer(Modifier.height(14.dp))
-                            Text(
-                                if (isMusicMode) "Antrean Berikutnya" else "Video Terkait",
-                                color = VtTextPrimary,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    }
+                                Spacer(Modifier.height(10.dp))
 
-                    items(detail.relatedVideos, key = { it.url }) { rel ->
-                        Column {
-                            VideoCard(video = rel, onClick = { onRelatedClick(rel) })
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp)
-                                    .offset(y = (-6).dp),
-                                horizontalArrangement = Arrangement.End
-                            ) {
-                                TextButton(onClick = {
-                                    onAddToQueue(rel)
-                                    Toast.makeText(context, "Ditambahkan ke Antrean", Toast.LENGTH_SHORT).show()
-                                }) {
-                                    Icon(Icons.Rounded.AddToQueue, contentDescription = null, tint = VtSponsorGreen, modifier = Modifier.size(15.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("+ Antrean", color = VtSponsorGreen, fontSize = 12.sp)
+                                // Action Pills (including Ringkas AI & Tanya Gemini!)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    ActionPill(
+                                        icon = Icons.Rounded.AutoAwesome,
+                                        label = "Ringkas AI",
+                                        highlighted = true
+                                    ) {
+                                        showAiDialog = true
+                                        isAiLoading = true
+                                        aiSummaryText = ""
+                                        scope.launch {
+                                            aiSummaryText = ExternalApis.summarizeVideoWithFreeAi(detail)
+                                            isAiLoading = false
+                                        }
+                                    }
+                                    ActionPill(Icons.Rounded.Share, "Tanya Gemini") {
+                                        shareToGemini(context, video.title, video.url)
+                                    }
+                                    ActionPill(
+                                        icon = if (isMusicMode) Icons.Rounded.Videocam else Icons.Rounded.MusicNote,
+                                        label = if (isMusicMode) "Mode Video" else "Mode Musik",
+                                        highlighted = isMusicMode
+                                    ) { onToggleMusicMode() }
+                                    ActionPill(Icons.Rounded.QueueMusic, "Antrean (${queue.size})") { showQueueDialog = true }
+                                    ActionPill(Icons.Rounded.PlaylistAdd, "Playlist") { showPlaylistDialog = true }
+                                    ActionPill(Icons.Rounded.ClosedCaption, "CC: $activeSubtitleLabel") { showSubtitleDialog = true }
+                                    ActionPill(Icons.Rounded.HighQuality, "Kualitas") { showQualityDialog = true }
+                                    ActionPill(Icons.Rounded.Speed, "${currentSpeed}x") { showSpeedDialog = true }
+                                    ActionPill(Icons.Rounded.PictureInPictureAlt, "PiP") { onEnterPip() }
+                                    ActionPill(Icons.Rounded.ThumbUp, formatCompactCount(detail.likeCount)) {}
+                                    ActionPill(Icons.Rounded.ThumbDown, detail.dislikeCount?.let { formatCompactCount(it) } ?: "Dislike") {}
+                                    ActionPill(Icons.Rounded.WatchLater, if (isWatchLater) "Tersimpan" else "Nanti") { onToggleWatchLater(video) }
+                                    ActionPill(Icons.Rounded.Download, "Unduh") {
+                                        val stream = if (isMusicMode) {
+                                            detail.streams.firstOrNull { it.isAudioOnly } ?: detail.streams.firstOrNull()
+                                        } else {
+                                            detail.streams.firstOrNull { !it.isAudioOnly && !it.isVideoOnly } ?: detail.streams.firstOrNull()
+                                        }
+                                        if (stream != null) enqueueDownload(context, video.title, stream.url, stream.isAudioOnly)
+                                        else Toast.makeText(context, "Stream unduhan tidak tersedia", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+
+                                if (detail.comments.isNotEmpty() && !isMusicMode) {
+                                    Spacer(Modifier.height(12.dp))
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(20.dp))
+                                            .background(VtSurface)
+                                            .border(0.75.dp, VtGlassBorder, RoundedCornerShape(20.dp))
+                                            .padding(14.dp)
+                                    ) {
+                                        Text("Komentar (${detail.comments.size})", color = VtTextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                        Spacer(Modifier.height(6.dp))
+                                        val first = detail.comments.first()
+                                        Text("${first.author}: ${first.text}", color = VtTextSecondary, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                Spacer(Modifier.height(14.dp))
+                                Text(if (isMusicMode) "Antrean Berikutnya" else "Video Terkait", color = VtTextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+
+                        items(detail.relatedVideos, key = { it.url }) { rel ->
+                            Column {
+                                VideoCard(video = rel, onClick = { onRelatedClick(rel) })
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).offset(y = (-6).dp),
+                                    horizontalArrangement = Arrangement.End
+                                ) {
+                                    TextButton(onClick = {
+                                        onAddToQueue(rel)
+                                        Toast.makeText(context, "Ditambahkan ke Antrean", Toast.LENGTH_SHORT).show()
+                                    }) {
+                                        Icon(Icons.Rounded.AddToQueue, contentDescription = null, tint = VtSponsorGreen, modifier = Modifier.size(15.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("+ Antrean", color = VtSponsorGreen, fontSize = 12.sp)
+                                    }
                                 }
                             }
                         }
@@ -478,6 +412,34 @@ fun PlayerScreen(
                 }
             }
         }
+    }
+
+    // AI Summary dialog (zero API key!)
+    if (showAiDialog && detail != null) {
+        AlertDialog(
+            onDismissRequest = { showAiDialog = false },
+            containerColor = VtGlassSolid,
+            title = { Text("Ringkas AI Instan", color = VtTextPrimary) },
+            text = {
+                if (isAiLoading) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(color = VtSponsorGreen, modifier = Modifier.size(22.dp))
+                        Spacer(Modifier.width(12.dp))
+                        Text("Sedang meringkas video...", color = VtTextSecondary, fontSize = 13.sp)
+                    }
+                } else {
+                    Text(aiSummaryText, color = VtTextPrimary, fontSize = 13.sp, lineHeight = 20.sp)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { shareToGemini(context, detail.video.title, detail.video.url) }) {
+                    Text("Tanya Gemini", color = VtSponsorGreen)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAiDialog = false }) { Text("Tutup", color = VtTextSecondary) }
+            }
+        )
     }
 
     if (showQualityDialog && detail != null) {
@@ -490,7 +452,7 @@ fun PlayerScreen(
                     detail.streams.forEach { opt ->
                         Text(
                             text = opt.label,
-                            color = VtTextPrimary,
+                            color = if (opt.label == activeStreamLabel) VtSponsorGreen else VtTextPrimary,
                             modifier = Modifier.fillMaxWidth().clickable {
                                 onSelectStream(opt)
                                 showQualityDialog = false
@@ -600,9 +562,7 @@ fun PlayerScreen(
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = VtAccentRed),
                         modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("+ Buat Playlist Baru")
-                    }
+                    ) { Text("+ Buat Playlist Baru") }
                     Spacer(Modifier.height(8.dp))
                     playlists.forEach { pl ->
                         val inside = pl.videos.any { it.url == currentVideo.url }
@@ -613,11 +573,7 @@ fun PlayerScreen(
                             }.padding(vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                if (inside) Icons.Rounded.CheckCircle else Icons.Rounded.PlaylistPlay,
-                                contentDescription = null,
-                                tint = if (inside) VtSponsorGreen else VtTextSecondary
-                            )
+                            Icon(if (inside) Icons.Rounded.CheckCircle else Icons.Rounded.PlaylistPlay, contentDescription = null, tint = if (inside) VtSponsorGreen else VtTextSecondary)
                             Spacer(Modifier.width(8.dp))
                             Text("${pl.name} (${pl.videos.size})", color = VtTextPrimary, fontSize = 14.sp)
                         }
@@ -644,7 +600,7 @@ fun PlayerScreen(
                             color = if (sp == currentSpeed) VtAccentRed else VtTextPrimary,
                             modifier = Modifier.fillMaxWidth().clickable {
                                 currentSpeed = sp
-                                player?.setPlaybackSpeed(sp)
+                                player.setPlaybackSpeed(sp)
                                 showSpeedDialog = false
                             }.padding(vertical = 10.dp)
                         )
@@ -657,8 +613,139 @@ fun PlayerScreen(
 }
 
 @Composable
+private fun VideoControlsOverlay(
+    player: Player,
+    isPlaying: Boolean,
+    isFullscreen: Boolean,
+    streamBadge: String,
+    onMinimize: () -> Unit,
+    onTogglePlay: () -> Unit,
+    onRewind: () -> Unit,
+    onForward: () -> Unit,
+    onToggleFullscreen: () -> Unit,
+    onLock: () -> Unit
+) {
+    var positionMs by remember { mutableLongStateOf(0L) }
+    var durationMs by remember { mutableLongStateOf(1L) }
+    var isDragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(player) {
+        while (true) {
+            if (!isDragging) {
+                positionMs = player.currentPosition.coerceAtLeast(0L)
+            }
+            val d = player.duration
+            if (d > 0L) durationMs = d
+            delay(350)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0x66000000))
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.SpaceBetween
+    ) {
+        // Top bar
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            IconButton(onClick = onMinimize, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Minimize", tint = Color.White)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (streamBadge.isNotBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xAA000000))
+                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                    ) {
+                        Text(streamBadge, color = VtSponsorGreen, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                IconButton(onClick = onLock, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.Rounded.LockOpen, contentDescription = "Kunci Layar", tint = Color.White, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+
+        // Center controls: -10s | Play/Pause | +10s
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onRewind, modifier = Modifier.size(46.dp)) {
+                Icon(Icons.Rounded.Replay10, contentDescription = "-10 dtk", tint = Color.White, modifier = Modifier.size(32.dp))
+            }
+            Box(
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xAA000000))
+                    .border(1.dp, Color(0x55FFFFFF), CircleShape)
+                    .clickable { onTogglePlay() },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    contentDescription = "Putar/Jeda",
+                    tint = Color.White,
+                    modifier = Modifier.size(32.dp)
+                )
+            }
+            IconButton(onClick = onForward, modifier = Modifier.size(46.dp)) {
+                Icon(Icons.Rounded.Forward10, contentDescription = "+10 dtk", tint = Color.White, modifier = Modifier.size(32.dp))
+            }
+        }
+
+        // Bottom smooth draggable Seekbar + Fullscreen/Rotate button!
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val shownMs = if (isDragging) (dragFraction * durationMs).toLong() else positionMs
+            Text(formatDuration(shownMs / 1000), color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+            Slider(
+                value = if (isDragging) dragFraction else (positionMs.toFloat() / durationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f),
+                onValueChange = { f ->
+                    isDragging = true
+                    dragFraction = f
+                },
+                onValueChangeFinished = {
+                    val targetMs = (dragFraction * durationMs).toLong()
+                    player.seekTo(targetMs)
+                    positionMs = targetMs
+                    isDragging = false
+                },
+                colors = SliderDefaults.colors(
+                    thumbColor = VtAccentRed,
+                    activeTrackColor = VtAccentRed,
+                    inactiveTrackColor = Color(0x66FFFFFF)
+                ),
+                modifier = Modifier.weight(1f).padding(horizontal = 6.dp).height(26.dp)
+            )
+            Text(formatDuration(durationMs / 1000), color = Color.White, fontSize = 11.sp)
+            IconButton(onClick = onToggleFullscreen, modifier = Modifier.size(34.dp)) {
+                Icon(
+                    imageVector = if (isFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                    contentDescription = "Rotasi Fullscreen",
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun MusicPlayerHeader(
-    player: Player?,
+    player: Player,
     detail: VideoDetail?,
     isPlaying: Boolean,
     isRepeatOne: Boolean,
@@ -675,21 +762,17 @@ private fun MusicPlayerHeader(
     var durationMs by remember { mutableLongStateOf(1L) }
     LaunchedEffect(player) {
         while (true) {
-            if (player != null) {
-                positionMs = player.currentPosition.coerceAtLeast(0L)
-                val d = player.duration
-                if (d > 0) durationMs = d
-            }
-            delay(500)
+            positionMs = player.currentPosition.coerceAtLeast(0L)
+            val d = player.duration
+            if (d > 0) durationMs = d
+            delay(400)
         }
     }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(
-                Brush.verticalGradient(listOf(Color(0xFF1F161D), VtBackground))
-            )
+            .background(Brush.verticalGradient(listOf(Color(0xFF1F161D), VtBackground)))
             .padding(horizontal = 20.dp, vertical = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -701,49 +784,29 @@ private fun MusicPlayerHeader(
             Box(
                 modifier = Modifier.size(36.dp).clip(CircleShape).background(VtSurface).border(0.75.dp, VtGlassBorder, CircleShape).clickable { onMinimize() },
                 contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Minimize", tint = VtTextPrimary)
-            }
+            ) { Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Minimize", tint = VtTextPrimary) }
             Text("Mode Musik • Latar Belakang", color = VtSponsorGreen, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             Box(
                 modifier = Modifier.size(36.dp).clip(CircleShape).background(VtSurface).border(0.75.dp, VtGlassBorder, CircleShape).clickable { onOpenQueue() },
                 contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Rounded.QueueMusic, contentDescription = "Antrean ($queueCount)", tint = VtTextPrimary, modifier = Modifier.size(18.dp))
-            }
+            ) { Icon(Icons.Rounded.QueueMusic, contentDescription = "Antrean ($queueCount)", tint = VtTextPrimary, modifier = Modifier.size(18.dp)) }
         }
         Spacer(Modifier.height(14.dp))
         AsyncImage(
             model = detail?.video?.thumbnailUrl ?: "",
             contentDescription = detail?.video?.title ?: "",
             contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .size(220.dp)
-                .clip(RoundedCornerShape(24.dp))
-                .border(1.dp, VtGlassBorder, RoundedCornerShape(24.dp))
-                .background(VtChip)
+            modifier = Modifier.size(210.dp).clip(RoundedCornerShape(24.dp)).border(1.dp, VtGlassBorder, RoundedCornerShape(24.dp)).background(VtChip)
         )
-        Spacer(Modifier.height(16.dp))
-        Text(
-            text = detail?.video?.title ?: "Memuat...",
-            color = VtTextPrimary,
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center
-        )
+        Spacer(Modifier.height(14.dp))
+        Text(detail?.video?.title ?: "Memuat...", color = VtTextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
         Spacer(Modifier.height(4.dp))
         Text(detail?.video?.uploaderName ?: "", color = VtTextSecondary, fontSize = 13.sp, maxLines = 1)
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
         Slider(
             value = (positionMs.toFloat() / durationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f),
-            onValueChange = { frac -> player?.seekTo((frac * durationMs).toLong()) },
-            colors = SliderDefaults.colors(
-                thumbColor = Color.White,
-                activeTrackColor = VtAccentRed,
-                inactiveTrackColor = VtChip
-            ),
+            onValueChange = { frac -> player.seekTo((frac * durationMs).toLong()) },
+            colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = VtAccentRed, inactiveTrackColor = VtChip),
             modifier = Modifier.fillMaxWidth()
         )
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -757,39 +820,20 @@ private fun MusicPlayerHeader(
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onToggleRepeat) {
-                Icon(
-                    imageVector = if (isRepeatOne) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
-                    contentDescription = "Ulangi",
-                    tint = if (isRepeatOne) VtAccentRed else VtTextSecondary
-                )
+                Icon(if (isRepeatOne) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat, contentDescription = "Ulangi", tint = if (isRepeatOne) VtAccentRed else VtTextSecondary)
             }
             Box(
                 modifier = Modifier.size(48.dp).clip(CircleShape).background(VtSurface).border(0.75.dp, VtGlassBorder, CircleShape).clickable { onPrev() },
                 contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Rounded.SkipPrevious, contentDescription = "Sebelumnya", tint = VtTextPrimary, modifier = Modifier.size(28.dp))
-            }
+            ) { Icon(Icons.Rounded.SkipPrevious, contentDescription = "Sebelumnya", tint = VtTextPrimary, modifier = Modifier.size(28.dp)) }
             Box(
-                modifier = Modifier
-                    .size(64.dp)
-                    .clip(CircleShape)
-                    .background(Color.White)
-                    .clickable { onTogglePlay() },
+                modifier = Modifier.size(64.dp).clip(CircleShape).background(Color.White).clickable { onTogglePlay() },
                 contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    contentDescription = "Putar/Jeda",
-                    tint = Color.Black,
-                    modifier = Modifier.size(34.dp)
-                )
-            }
+            ) { Icon(if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, contentDescription = "Putar/Jeda", tint = Color.Black, modifier = Modifier.size(34.dp)) }
             Box(
                 modifier = Modifier.size(48.dp).clip(CircleShape).background(VtSurface).border(0.75.dp, VtGlassBorder, CircleShape).clickable { onNext() },
                 contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Rounded.SkipNext, contentDescription = "Berikutnya", tint = VtTextPrimary, modifier = Modifier.size(28.dp))
-            }
+            ) { Icon(Icons.Rounded.SkipNext, contentDescription = "Berikutnya", tint = VtTextPrimary, modifier = Modifier.size(28.dp)) }
             IconButton(onClick = onSwitchToVideo) {
                 Icon(Icons.Rounded.OndemandVideo, contentDescription = "Video", tint = VtTextSecondary)
             }
@@ -813,19 +857,27 @@ private fun ActionPill(
             .padding(horizontal = 13.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(
-            icon,
-            contentDescription = label,
-            tint = if (highlighted) VtSponsorGreen else VtTextPrimary,
-            modifier = Modifier.size(16.dp)
-        )
+        Icon(icon, contentDescription = label, tint = if (highlighted) VtSponsorGreen else VtTextPrimary, modifier = Modifier.size(16.dp))
         Spacer(Modifier.width(6.dp))
-        Text(
-            label,
-            color = if (highlighted) VtSponsorGreen else VtTextPrimary,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium
-        )
+        Text(label, color = if (highlighted) VtSponsorGreen else VtTextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+private fun shareToGemini(context: Context, title: String, url: String) {
+    val promptText = "Tolong ringkas dan jelaskan isi video YouTube ini secara singkat:\n$title\n$url"
+    try {
+        val geminiIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, promptText)
+            setPackage("com.google.android.apps.bard")
+        }
+        context.startActivity(geminiIntent)
+    } catch (_: Exception) {
+        val fallback = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, promptText)
+        }
+        context.startActivity(Intent.createChooser(fallback, "Kirim ke Gemini / AI"))
     }
 }
 

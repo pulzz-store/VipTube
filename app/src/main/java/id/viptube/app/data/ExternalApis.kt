@@ -6,12 +6,13 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 object ExternalApis {
     private val client = OkHttpClient.Builder()
-        .readTimeout(8, TimeUnit.SECONDS)
-        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
         .build()
 
     suspend fun fetchSponsorSegments(videoId: String): List<SponsorSegment> = withContext(Dispatchers.IO) {
@@ -51,6 +52,34 @@ object ExternalApis {
         } catch (_: Exception) {
             null
         }
+    }
+
+    suspend fun summarizeVideoWithFreeAi(detail: VideoDetail): String = withContext(Dispatchers.IO) {
+        val descSnippet = detail.description.replace("\n", " ").take(450)
+        val commentsSnippet = detail.comments.take(5).joinToString(" | ") { it.text.take(80) }
+        val prompt = "Ringkas video YouTube ini dalam 3-4 poin singkat berbahasa Indonesia yang santai. " +
+            "Judul: ${detail.video.title}. Channel: ${detail.video.uploaderName}. " +
+            "Deskripsi: $descSnippet. Komentar penonton: $commentsSnippet"
+        try {
+            val encoded = URLEncoder.encode(prompt, "UTF-8")
+            val url = "https://text.pollinations.ai/$encoded"
+            val req = Request.Builder().url(url).build()
+            client.newCall(req).execute().use { res ->
+                val text = res.body?.string()?.trim().orEmpty()
+                if (res.isSuccessful && text.length > 20 && !text.startsWith("<!")) {
+                    return@withContext text
+                }
+            }
+        } catch (_: Exception) {}
+
+        // Instant local fallback so the button always works even when free server is busy
+        val localPoints = buildList {
+            add("• Judul: ${detail.video.title} (${detail.video.uploaderName})")
+            if (descSnippet.isNotBlank()) add("• Deskripsi singkat: ${descSnippet.take(180)}...")
+            if (detail.comments.isNotEmpty()) add("• Reaksi penonton: \"${detail.comments.first().text.take(120)}\"")
+            add("• (Server AI gratis sedang padat — ini ringkasan lokal otomatis. Kamu juga bisa tekan 'Tanya Gemini' untuk analisa lengkap!)")
+        }
+        localPoints.joinToString("\n")
     }
 
     suspend fun checkLatestGitHubRelease(repo: String): GitHubReleaseInfo? = withContext(Dispatchers.IO) {

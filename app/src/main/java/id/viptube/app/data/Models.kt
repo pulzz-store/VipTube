@@ -25,7 +25,9 @@ data class StreamOption(
     val url: String,
     val height: Int,
     val isAudioOnly: Boolean = false,
-    val isVideoOnly: Boolean = false
+    val isVideoOnly: Boolean = false,
+    val audioUrl: String? = null,
+    val isH264: Boolean = true
 )
 
 @Immutable
@@ -134,7 +136,6 @@ fun fallbackThumbnail(videoId: String): String {
 
 fun formatUploadDate(raw: String): String {
     if (raw.isBlank()) return ""
-    // Convert ISO timestamp like 2026-11-14T04:00:31-08:00 -> 14 Nov 2026
     val iso = Regex("^(\\d{4})-(\\d{2})-(\\d{2})").find(raw.trim())
     if (iso != null) {
         val year = iso.groupValues[1]

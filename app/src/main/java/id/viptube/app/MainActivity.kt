@@ -2,10 +2,9 @@ package id.viptube.app
 
 import android.Manifest
 import android.app.PictureInPictureParams
-import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
@@ -19,20 +18,17 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
-import androidx.media3.common.C
-import androidx.media3.common.MediaItem
-import androidx.media3.common.MediaMetadata
-import androidx.media3.common.MimeTypes
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.Player
-import androidx.media3.session.MediaController
-import androidx.media3.session.SessionToken
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import com.google.common.util.concurrent.ListenableFuture
 import id.viptube.app.data.*
 import id.viptube.app.player.PlaybackService
+import id.viptube.app.player.PlayerHolder
 import id.viptube.app.ui.components.BottomTab
 import id.viptube.app.ui.components.MiniPlayerBar
 import id.viptube.app.ui.components.VipTubeBottomBar
@@ -44,26 +40,11 @@ import java.util.UUID
 
 class MainActivity : ComponentActivity() {
     private lateinit var storage: LocalStorage
-    private var controllerFuture: ListenableFuture<MediaController>? = null
-    private val mediaControllerState = mutableStateOf<MediaController?>(null)
     private val incomingUrlState = mutableStateOf<String?>(null)
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {}
-
-    override fun onStart() {
-        super.onStart()
-        val sessionToken = SessionToken(this, ComponentName(this, PlaybackService::class.java))
-        controllerFuture = MediaController.Builder(this, sessionToken).buildAsync()
-        controllerFuture?.addListener({
-            try {
-                mediaControllerState.value = controllerFuture?.get()
-            } catch (_: Exception) {
-                mediaControllerState.value = null
-            }
-        }, ContextCompat.getMainExecutor(this))
-    }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -87,9 +68,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onDestroy() {
-        controllerFuture?.let { MediaController.releaseFuture(it) }
-        super.onDestroy()
+    private fun applyFullscreenSystemBars(fullscreen: Boolean) {
+        requestedOrientation = if (fullscreen) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (fullscreen) {
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -97,6 +88,12 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         storage = LocalStorage(this)
         handleIncomingIntent(intent)
+
+        // Direct in-process ExoPlayer shared with PlaybackService (NO IPC black video!)
+        val player = PlayerHolder.getOrCreate(this)
+        try {
+            startService(Intent(this, PlaybackService::class.java))
+        } catch (_: Exception) {}
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -113,17 +110,17 @@ class MainActivity : ComponentActivity() {
                 val currentRoute = backStack?.destination?.route ?: BottomTab.HOME.route
                 val scope = rememberCoroutineScope()
 
-                val player = mediaControllerState.value
                 var localState by remember { mutableStateOf(storage.load()) }
                 var activeVideo by remember { mutableStateOf<VideoItem?>(null) }
                 var activeDetail by remember { mutableStateOf<VideoDetail?>(null) }
-                var activeStreamUrl by remember { mutableStateOf<String?>(null) }
+                var activeStream by remember { mutableStateOf<StreamOption?>(null) }
                 var isPlayerExpanded by remember { mutableStateOf(false) }
+                var isFullscreen by remember { mutableStateOf(false) }
                 var isMusicMode by remember { mutableStateOf(localState.settings.musicModeDefault) }
                 var isRepeatOne by remember { mutableStateOf(false) }
                 var isDetailLoading by remember { mutableStateOf(false) }
                 var detailError by remember { mutableStateOf<String?>(null) }
-                var isPlaying by remember { mutableStateOf(false) }
+                var isPlaying by remember { mutableStateOf(player.isPlaying) }
                 var playQueue by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
 
                 fun updateLocal(newState: LocalDataState) {
@@ -131,46 +128,29 @@ class MainActivity : ComponentActivity() {
                     storage.save(newState)
                 }
 
-                fun buildMediaItem(video: VideoItem, streamUrl: String, subtitle: SubtitleOption? = null): MediaItem {
-                    val thumb = fallbackThumbnail(video.id).ifEmpty { video.thumbnailUrl }
-                    val metadata = MediaMetadata.Builder()
-                        .setTitle(video.title)
-                        .setArtist(video.uploaderName)
-                        .setArtworkUri(if (thumb.isNotBlank()) Uri.parse(thumb) else null)
-                        .build()
-
-                    val builder = MediaItem.Builder()
-                        .setUri(streamUrl)
-                        .setMediaMetadata(metadata)
-
-                    if (subtitle != null) {
-                        val subConfig = MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitle.url))
-                            .setMimeType(MimeTypes.APPLICATION_TTML)
-                            .setLanguage(subtitle.languageCode)
-                            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-                            .build()
-                        builder.setSubtitleConfigurations(listOf(subConfig))
-                    }
-                    return builder.build()
+                // NEVER fall back to audio-only when picking a video stream!
+                fun pickBestVideoStream(streams: List<StreamOption>): StreamOption? {
+                    val videoStreams = streams.filter { !it.isAudioOnly }
+                    return videoStreams.firstOrNull { it.isH264 && !it.isVideoOnly && it.height == 480 }
+                        ?: videoStreams.firstOrNull { it.isH264 && !it.isVideoOnly && it.height == 360 }
+                        ?: videoStreams.firstOrNull { it.isH264 && !it.isVideoOnly && it.height == 720 }
+                        ?: videoStreams.firstOrNull { it.isH264 && it.height == 480 }
+                        ?: videoStreams.firstOrNull { it.isH264 && it.height == 360 }
+                        ?: videoStreams.firstOrNull { it.isH264 && it.height == 720 }
+                        ?: videoStreams.firstOrNull { it.isH264 }
+                        ?: videoStreams.firstOrNull()
                 }
 
-                fun playStream(video: VideoItem, streamUrl: String, seekToMs: Long = 0L, subtitle: SubtitleOption? = null) {
-                    activeStreamUrl = streamUrl
-                    val p = mediaControllerState.value ?: return
-                    p.setMediaItem(buildMediaItem(video, streamUrl, subtitle))
-                    p.repeatMode = if (isRepeatOne) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
-                    p.prepare()
-                    if (seekToMs > 0L) p.seekTo(seekToMs)
-                    p.playWhenReady = true
-                }
-
-                fun pickSmoothVideoStream(streams: List<StreamOption>): StreamOption? {
-                    val videos = streams.filter { !it.isAudioOnly }
-                    return videos.firstOrNull { it.height == 480 }
-                        ?: videos.firstOrNull { it.height == 360 }
-                        ?: videos.firstOrNull { it.height == 720 }
-                        ?: videos.firstOrNull()
-                        ?: streams.firstOrNull()
+                fun startStream(video: VideoItem, stream: StreamOption, seekToMs: Long = 0L, subtitle: SubtitleOption? = null) {
+                    activeStream = stream
+                    PlayerHolder.playStream(
+                        context = this@MainActivity,
+                        video = video,
+                        stream = stream,
+                        repeatOne = isRepeatOne,
+                        seekToMs = seekToMs,
+                        subtitle = subtitle
+                    )
                 }
 
                 fun openVideo(video: VideoItem, expand: Boolean = true) {
@@ -191,12 +171,14 @@ class MainActivity : ComponentActivity() {
                         res.onSuccess { detail ->
                             activeDetail = detail
                             val chosen = if (isMusicMode) {
-                                detail.streams.firstOrNull { it.isAudioOnly } ?: detail.streams.firstOrNull()
+                                detail.streams.firstOrNull { it.isAudioOnly } ?: pickBestVideoStream(detail.streams)
                             } else {
-                                pickSmoothVideoStream(detail.streams)
+                                pickBestVideoStream(detail.streams) ?: detail.streams.firstOrNull()
                             }
                             if (chosen != null) {
-                                playStream(detail.video, chosen.url)
+                                startStream(detail.video, chosen)
+                            } else {
+                                detailError = "Stream video tidak ditemukan."
                             }
                             isDetailLoading = false
                         }.onFailure { err ->
@@ -206,7 +188,6 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Handle YouTube deep links / Share intents from WhatsApp or Chrome
                 val pendingUrl = incomingUrlState.value
                 LaunchedEffect(pendingUrl) {
                     if (!pendingUrl.isNullOrBlank()) {
@@ -231,24 +212,19 @@ class MainActivity : ComponentActivity() {
                         playQueue = playQueue.drop(1)
                         openVideo(next, expand = isPlayerExpanded)
                     } else {
-                        val rel = activeDetail?.relatedVideos?.firstOrNull()
-                        if (rel != null) openVideo(rel, expand = isPlayerExpanded)
+                        activeDetail?.relatedVideos?.firstOrNull()?.let { openVideo(it, expand = isPlayerExpanded) }
                     }
                 }
 
                 fun playPrevTrack() {
-                    val p = mediaControllerState.value
-                    if (p != null && p.currentPosition > 4000L) {
-                        p.seekTo(0L)
+                    if (player.currentPosition > 4000L) {
+                        player.seekTo(0L)
                         return
                     }
-                    val prev = localState.history.getOrNull(1)
-                    if (prev != null) openVideo(prev, expand = isPlayerExpanded)
+                    localState.history.getOrNull(1)?.let { openVideo(it, expand = isPlayerExpanded) }
                 }
 
                 DisposableEffect(player) {
-                    if (player == null) return@DisposableEffect onDispose {}
-                    isPlaying = player.isPlaying
                     val listener = object : Player.Listener {
                         override fun onIsPlayingChanged(playing: Boolean) { isPlaying = playing }
                         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -259,23 +235,29 @@ class MainActivity : ComponentActivity() {
                     onDispose { player.removeListener(listener) }
                 }
 
-                Box(modifier = Modifier.fillMaxSize().background(VtBackground).systemBarsPadding()) {
+                val rootModifier = if (isFullscreen) {
+                    Modifier.fillMaxSize().background(VtBackground)
+                } else {
+                    Modifier.fillMaxSize().background(VtBackground).systemBarsPadding()
+                }
+
+                Box(modifier = rootModifier) {
                     Scaffold(
                         containerColor = VtBackground,
                         bottomBar = {
-                            if (!isPlayerExpanded && currentRoute != "search" && currentRoute != "google_login") {
+                            if (!isPlayerExpanded && !isFullscreen && currentRoute != "search" && currentRoute != "google_login") {
                                 Column {
                                     activeVideo?.let { vid ->
                                         MiniPlayerBar(
                                             video = vid,
                                             isPlaying = isPlaying,
                                             isMusicMode = isMusicMode,
-                                            onTogglePlay = { player?.let { if (it.isPlaying) it.pause() else it.play() } },
+                                            onTogglePlay = { if (player.isPlaying) player.pause() else player.play() },
                                             onNext = { playNextTrack() },
                                             onExpand = { isPlayerExpanded = true },
                                             onClose = {
-                                                player?.stop()
-                                                player?.clearMediaItems()
+                                                player.stop()
+                                                player.clearMediaItems()
                                                 activeVideo = null
                                                 activeDetail = null
                                             }
@@ -354,34 +336,41 @@ class MainActivity : ComponentActivity() {
                         PlayerScreen(
                             player = player,
                             detail = activeDetail,
+                            activeStreamLabel = activeStream?.label ?: "",
                             queue = playQueue,
                             playlists = localState.playlists,
                             isPlaying = isPlaying,
                             isMusicMode = isMusicMode,
                             isRepeatOne = isRepeatOne,
+                            isFullscreen = isFullscreen,
                             isLoading = isDetailLoading,
                             errorMsg = detailError,
                             isSubscribed = localState.subscriptions.any { it.name == vid.uploaderName },
                             isWatchLater = localState.watchLater.any { it.url == vid.url },
                             sponsorBlockEnabled = localState.settings.sponsorBlockEnabled,
+                            onToggleFullscreen = {
+                                val next = !isFullscreen
+                                isFullscreen = next
+                                applyFullscreenSystemBars(next)
+                            },
                             onToggleMusicMode = {
                                 val nextMode = !isMusicMode
                                 isMusicMode = nextMode
                                 val d = activeDetail
                                 if (d != null) {
-                                    val pos = player?.currentPosition ?: 0L
+                                    val pos = player.currentPosition
                                     val chosen = if (nextMode) {
                                         d.streams.firstOrNull { it.isAudioOnly } ?: d.streams.firstOrNull()
                                     } else {
-                                        pickSmoothVideoStream(d.streams)
+                                        pickBestVideoStream(d.streams)
                                     }
-                                    if (chosen != null) playStream(d.video, chosen.url, seekToMs = pos)
+                                    if (chosen != null) startStream(d.video, chosen, seekToMs = pos)
                                 }
                             },
                             onToggleRepeat = {
                                 val next = !isRepeatOne
                                 isRepeatOne = next
-                                player?.repeatMode = if (next) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+                                player.repeatMode = if (next) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
                             },
                             onPrevTrack = { playPrevTrack() },
                             onNextTrack = { playNextTrack() },
@@ -408,14 +397,12 @@ class MainActivity : ComponentActivity() {
                             onSelectStream = { opt ->
                                 val d = activeDetail ?: return@PlayerScreen
                                 isMusicMode = opt.isAudioOnly
-                                val pos = player?.currentPosition ?: 0L
-                                playStream(d.video, opt.url, seekToMs = pos)
+                                startStream(d.video, opt, seekToMs = player.currentPosition)
                             },
                             onSelectSubtitle = { sub ->
                                 val d = activeDetail ?: return@PlayerScreen
-                                val url = activeStreamUrl ?: return@PlayerScreen
-                                val pos = player?.currentPosition ?: 0L
-                                playStream(d.video, url, seekToMs = pos, subtitle = sub)
+                                val st = activeStream ?: return@PlayerScreen
+                                startStream(d.video, st, seekToMs = player.currentPosition, subtitle = sub)
                             },
                             onToggleSubscribe = { ch ->
                                 val exists = localState.subscriptions.any { it.name == ch.name }
@@ -430,7 +417,13 @@ class MainActivity : ComponentActivity() {
                                 updateLocal(localState.copy(watchLater = updated))
                             },
                             onRelatedClick = { openVideo(it) },
-                            onMinimize = { isPlayerExpanded = false },
+                            onMinimize = {
+                                if (isFullscreen) {
+                                    isFullscreen = false
+                                    applyFullscreenSystemBars(false)
+                                }
+                                isPlayerExpanded = false
+                            },
                             onEnterPip = { enterPipIfSupported() },
                             onRetry = { openVideo(vid) }
                         )
