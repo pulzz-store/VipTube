@@ -1,28 +1,23 @@
-# VipTube — Ad-Free YouTube Client (Android)
+# VipTube — Nonton YouTube & Dengar Musik Tanpa Iklan
 
-Aplikasi Android **VipTube** bergaya YouTube Mobile (Dark Mode) tanpa iklan, berbasis **Kotlin + Jetpack Compose + Media3 (ExoPlayer) + [NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor)**.
+Proyek Android (Kotlin + Jetpack Compose + Media3/ExoPlayer + Room + WorkManager + NewPipeExtractor) yang siap dikompilasi menjadi APK langsung via **GitHub Actions** tanpa PC lokal.
 
-## Fitur Utama
-- **100% Tanpa Iklan**: Memutar *direct stream* video/audio asli YouTube melalui ExoPlayer (bukan embed iframe).
-- **Tampilan Dark Mode ala YouTube Mobile**: Tab `Beranda`, `Shorts`, `Langganan`, `Koleksi`, filter chips (`Semua`, `Musik`, `Game`, `Berita`, `Podcast`, `Live`), dan *mini-player* melayang.
-- **SponsorBlock Otomatis**: Melewati segmen sponsor/intro/outro secara otomatis (bisa diaktifkan/nonaktifkan di `Koleksi > Pengaturan`).
-- **ReturnYouTubeDislike**: Menampilkan perkiraan jumlah dislike asli video.
-- **Background Play & Picture-in-Picture (PiP)**: Tetap putar audio saat aplikasi diminimize atau layar mati.
-- **Unduh Video/Audio**: Simpan langsung ke penyimpanan HP lewat Android DownloadManager.
-- **Tanpa Login Google**: Semua riwayat, tonton nanti, dan langganan disimpan lokal di HP.
+## Cara Build APK di GitHub Actions
+1. Ekstrak seluruh isi ZIP ini ke repository GitHub baru (branch `main`).
+2. Buka tab **Actions** → pilih workflow **Build & Release VipTube APK** → tunggu selesai.
+3. Unduh file `.apk` dari bagian **Artifacts** (`VipTube-APK`).
+4. Untuk membuat rilis otomatis agar fitur **Cek Update** di menu Koleksi aktif, buat tag versi misalnya `v1.0.0` di GitHub (`Releases` → `Draft a new release` / push tag `v1.0.0`).
 
-## Cara Build APK Otomatis di GitHub (Tanpa PC)
-1. Ekstrak `VipTube-Android.zip` lalu upload semua file & folder (termasuk folder `.github/`) ke repository GitHub baru kamu.
-2. Buka tab **Actions** di repository GitHub tersebut.
-3. Workflow **Build VipTube APK** akan otomatis berjalan (atau klik **Run workflow** jika perlu).
-4. Setelah centang hijau selesai, klik hasil build tersebut lalu unduh **VipTube-APK** di bagian **Artifacts**.
-5. Ekstrak dan install file `VipTube.apk` di HP Android kamu.
+## Konfigurasi Opsional
+- **Endpoint Cek Update:** Ubah `GITHUB_OWNER` dan `GITHUB_REPO` di `app/build.gradle.kts`.
+- **Signing APK Release:** Tambahkan secrets berikut di Settings → Secrets and variables → Actions:
+  - `KEYSTORE_BASE64`
+  - `STORE_PASSWORD`
+  - `KEY_ALIAS`
+  - `KEY_PASSWORD`
+  Jika tidak diisi, workflow otomatis mem-build **Debug APK** yang tetap siap dipasang.
+- **Ringkas AI (BYOK):** Masukkan Gemini API Key milik sendiri di menu **Koleksi → Pengaturan AI**. Tanpa API Key, tombol **Ringkas AI** & **Tanya Gemini** akan otomatis mengarahkan ke aplikasi/web Gemini.
 
-## Jika Suatu Saat YouTube Berubah / Error Ekstrak
-Buka file `app/build.gradle.kts`, lalu perbarui versi baris ini ke rilis terbaru dari GitHub TeamNewPipe/NewPipeExtractor (contoh: `v0.27.2`):
-```kotlin
-implementation("com.github.teamnewpipe:NewPipeExtractor:v0.26.4")
-```
-Commit perubahan tersebut agar GitHub Actions otomatis membuat APK versi terbaru.
-
-> **Catatan:** Proyek ini hanya untuk penggunaan pribadi & edukasi. Semua konten video bersumber langsung dari YouTube.
+## Catatan Kejujuran
+- Ekstraksi YouTube memakai `NewPipeExtractor` (tanpa API resmi Google). Perubahan sisi server YouTube dapat memerlukan pembaruan versi `newpipeExtractor` di `gradle/libs.versions.toml`.
+- Fitur Login Akun Google sengaja tidak memaksa WebView/cookie scraping karena risiko keamanan & suspend akun; seluruh Playlist, Tonton Nanti, Riwayat, dan Langganan berjalan 100% lokal (Room DB) dengan fitur backup/restore JSON.

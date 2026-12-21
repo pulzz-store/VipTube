@@ -4,8 +4,8 @@
 /.idea
 .DS_Store
 /build
-/app/build
 /captures
 .externalNativeBuild
 .cxx
-dist/
+local.properties
+app/release.keystore
